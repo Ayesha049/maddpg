@@ -25,7 +25,7 @@ def make_update_exp(vals, target_vals):
     expression = tf.group(*expression)
     return U.function([], [], updates=[expression])
 
-def p_train(make_obs_ph_n, act_space_n, p_index, p_func, q_func, optimizer, grad_norm_clipping=None, local_q_func=False, num_units=64, scope="trainer", reuse=None):
+def p_train(make_obs_ph_n, act_space_n, p_index, p_func, q_func, optimizer, adversarial, adv_eps, adv_eps_s, num_adversaries, grad_norm_clipping=None, local_q_func=False, num_units=64, scope="trainer", reuse=None):
     with tf.variable_scope(scope, reuse=reuse):
         # create distribtuions
         act_pdtype_n = [make_pdtype(act_space) for act_space in act_space_n]
@@ -47,11 +47,29 @@ def p_train(make_obs_ph_n, act_space_n, p_index, p_func, q_func, optimizer, grad
 
         act_input_n = act_ph_n + []
         act_input_n[p_index] = act_pd.sample()
+
         q_input = tf.concat(obs_ph_n + act_input_n, 1)
         if local_q_func:
             q_input = tf.concat([obs_ph_n[p_index], act_input_n[p_index]], 1)
         q = q_func(q_input, 1, scope="q_func", reuse=True, num_units=num_units)[:,0]
         pg_loss = -tf.reduce_mean(q)
+
+        if adversarial:
+            num_agents = len(act_input_n)
+            if p_index < num_adversaries:
+                adv_rate = [adv_eps_s *(i < num_adversaries) + adv_eps * (i >= num_adversaries) for i in range(num_agents)]
+            else:
+                adv_rate = [adv_eps_s *(i >= num_adversaries) + adv_eps * (i < num_adversaries) for i in range(num_agents)]
+            print("      adv rate for p_index : ", p_index, adv_rate)
+            raw_perturb = tf.gradients(pg_loss, act_input_n)
+            perturb = [tf.stop_gradient(tf.nn.l2_normalize(elem, axis = 1)) for elem in raw_perturb]
+            perturb = [perturb[i] * adv_rate[i] for i in range(num_agents)]
+            new_act_n = [perturb[i] + act_input_n[i] if i != p_index
+                    else act_input_n[i] for i in range(len(act_input_n))]
+            
+            adv_q_input = tf.concat(obs_ph_n + new_act_n, 1)
+            adv_q = q_func(adv_q_input, 1, scope = "q_func", reuse=True, num_units=num_units)[:,0]
+            pg_loss = -tf.reduce_mean(q)
 
         loss = pg_loss + p_reg * 1e-3
 
@@ -72,7 +90,7 @@ def p_train(make_obs_ph_n, act_space_n, p_index, p_func, q_func, optimizer, grad
 
         return act, train, update_target_p, {'p_values': p_values, 'target_act': target_act}
 
-def q_train(make_obs_ph_n, act_space_n, q_index, q_func, optimizer, grad_norm_clipping=None, local_q_func=False, scope="trainer", reuse=None, num_units=64):
+def q_train(make_obs_ph_n, act_space_n, q_index, q_func, optimizer, adversarial, adv_eps, adv_eps_s, num_adversaries, grad_norm_clipping=None, local_q_func=False, scope="trainer", reuse=None, num_units=64):
     with tf.variable_scope(scope, reuse=reuse):
         # create distribtuions
         act_pdtype_n = [make_pdtype(act_space) for act_space in act_space_n]
@@ -102,6 +120,23 @@ def q_train(make_obs_ph_n, act_space_n, q_index, q_func, optimizer, grad_norm_cl
 
         # target network
         target_q = q_func(q_input, 1, scope="target_q_func", num_units=num_units)[:,0]
+
+        if adversarial:
+            num_agents = len(act_ph_n)
+            if q_index < num_adversaries:
+                adv_rate = [adv_eps_s *(i < num_adversaries) + adv_eps * (i >= num_adversaries) for i in range(num_agents)]
+            else:
+                adv_rate = [adv_eps_s *(i >= num_adversaries) + adv_eps * (i < num_adversaries) for i in range(num_agents)]
+            print("      adv rate for q_index : ", q_index, adv_rate)
+
+            pg_loss = -tf.reduce_mean(target_q)
+            raw_perturb = tf.gradients(pg_loss, act_ph_n)
+            perturb = [adv_eps * tf.stop_gradient(tf.nn.l2_normalize(elem, axis = 1)) for elem in raw_perturb]
+            new_act_n = [perturb[i] + act_ph_n[i] if i != q_index
+                    else act_ph_n[i] for i in range(len(act_ph_n))]
+            adv_q_input = tf.concat(obs_ph_n + new_act_n, 1)
+            target_q = q_func(adv_q_input, 1, scope ='target_q_func', reuse=True, num_units=num_units)[:,0]
+
         target_q_func_vars = U.scope_vars(U.absolute_scope_name("target_q_func"))
         update_target_q = make_update_exp(q_func_vars, target_q_func_vars)
 
@@ -110,8 +145,9 @@ def q_train(make_obs_ph_n, act_space_n, q_index, q_func, optimizer, grad_norm_cl
         return train, update_target_q, {'q_values': q_values, 'target_q_values': target_q_values}
 
 class MADDPGAgentTrainer(AgentTrainer):
-    def __init__(self, name, model, obs_shape_n, act_space_n, agent_index, args, local_q_func=False):
+    def __init__(self, name, model, obs_shape_n, act_space_n, agent_index, args, local_q_func, policy_name, adversarial):
         self.name = name
+        self.scope = self.name + "_" + policy_name
         self.n = len(obs_shape_n)
         self.agent_index = agent_index
         self.args = args
@@ -121,24 +157,32 @@ class MADDPGAgentTrainer(AgentTrainer):
 
         # Create all the functions necessary to train the model
         self.q_train, self.q_update, self.q_debug = q_train(
-            scope=self.name,
+            scope=self.scope,
             make_obs_ph_n=obs_ph_n,
             act_space_n=act_space_n,
             q_index=agent_index,
             q_func=model,
             optimizer=tf.train.AdamOptimizer(learning_rate=args.lr),
+            adversarial = adversarial,
+            adv_eps = args.adv_eps,
+            adv_eps_s = args.adv_eps_s,
+            num_adversaries = args.num_adversaries,
             grad_norm_clipping=0.5,
             local_q_func=local_q_func,
             num_units=args.num_units
         )
         self.act, self.p_train, self.p_update, self.p_debug = p_train(
-            scope=self.name,
+            scope=self.scope,
             make_obs_ph_n=obs_ph_n,
             act_space_n=act_space_n,
             p_index=agent_index,
             p_func=model,
             q_func=model,
             optimizer=tf.train.AdamOptimizer(learning_rate=args.lr),
+            adversarial = adversarial,
+            adv_eps = args.adv_eps,
+            adv_eps_s = args.adv_eps_s,
+            num_adversaries = args.num_adversaries,
             grad_norm_clipping=0.5,
             local_q_func=local_q_func,
             num_units=args.num_units
@@ -147,6 +191,16 @@ class MADDPGAgentTrainer(AgentTrainer):
         self.replay_buffer = ReplayBuffer(1e6)
         self.max_replay_buffer_len = args.batch_size * args.max_episode_len
         self.replay_sample_index = None
+        self.policy_name = policy_name
+        self.adversarial = adversarial
+        self.act_space_n = act_space_n
+        self.local_q_func = local_q_func
+
+    def debuginfo(self):
+        return {'name': self.name, 'index': self.agent_index, 'scope': self.scope,
+                'policy_name': self.policy_name, 'adversarial': self.adversarial,
+                'local_q_func':self.local_q_func,
+                'adv_eps': self.args.adv_eps}
 
     def action(self, obs):
         return self.act(obs[None])[0]
